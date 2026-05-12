@@ -1,0 +1,8 @@
+numpy==1.24.3
+matplotlib
+PyQt5
+PySide2
+pandas
+tushare
+backtrader
+pyfolio

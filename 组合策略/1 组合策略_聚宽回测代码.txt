@@ -1,0 +1,414 @@
+# 大市值策略原版：
+# 克隆自聚宽文章：https://www.joinquant.com/post/50043
+# 标题：国庆节献礼：实例说明白马股攻防转换策略
+# 作者：蚂蚁量化
+
+# ETF轮动策略原版：
+# 克隆自聚宽文章：https://www.joinquant.com/post/42673
+# 标题：【回顾3】ETF策略之核心资产轮动
+# 作者：wywy1995
+
+# 小市值策略原版（见评论区）：
+# 克隆自聚宽文章：https://www.joinquant.com/post/40004
+# 标题：删
+# 作者：开心果
+
+# 导入函数库
+from jqdata import *
+
+# 初始化函数，设定基准等等
+def initialize(context):
+    # 设定沪深300作为基准
+    set_benchmark('000300.XSHG')
+    # 开启动态复权模式(真实价格)
+    set_option('use_real_price', True)
+	#防止未来函数
+    set_option("avoid_future_data", True)
+    # 过滤掉order系列API产生的比error级别低的log
+    log.set_level('order', 'error')
+    # 设置滑点 https://www.joinquant.com/view/community/detail/a31a822d1cfa7e83b1dda228d4562a70
+    # set_slippage(FixedSlippage(0.000))
+    
+    ##################### 1 大市值策略参数 ############
+    g.market_temperature = 'warm' # 市场温度 warm
+    g.index = '000300.XSHG'
+    g.buy_large_cap_num = 5 # 大市值股票买入数量
+    g.large_cap = []
+    g.large_cap_holding = []
+    g.large_cap_cash = context.portfolio.available_cash/3
+    
+    ############# 2 ETF轮动策略参数 ##################
+    g.etf_pool = [
+        '518880.XSHG', #黄金ETF（大宗商品）
+        '513100.XSHG', #纳指100（海外资产）
+        '159915.XSHE', #创业板100（成长股，科技股，中小盘）
+        '510180.XSHG', #上证180（价值股，蓝筹股，中大盘）
+        ]
+    g.m_days = 25 #动量参考天数   
+    g.etf = []
+    g.buy_etf_num  = 1 # ETF买入数量
+    g.etf_holding = []
+    g.etf_cash = context.portfolio.available_cash/3
+    
+    ############### 3 小市值策略参数 ####################
+    g.buy_small_cap_num = 10 # 小市值股票买入数量
+    g.small_cap = []
+    g.small_cap_holding = []
+    g.small_cap_cash = context.portfolio.available_cash/3
+    g.small_cap_high_limit_list = []
+    
+    # 交易费用
+    set_order_cost(OrderCost(open_tax=0, close_tax=0.0005, open_commission=0.00012, 
+                            close_commission=0.00012, min_commission=5), type='stock') 
+                            
+    set_order_cost(OrderCost(open_tax=0, close_tax=0, open_commission=0.00012, 
+                            close_commission=0.00012, close_today_commission=0, min_commission=0), type='fund')
+
+    ########### 大市值股票策略的运行
+    run_monthly(before_market_open_large_cap, 1, time='5:00', reference_security='000300.XSHG')
+    run_monthly(trade_large_cap, 1, time='9:45', reference_security='000300.XSHG')
+
+    # ETF轮动策略的运行
+    run_daily(trade_etf, '9:45') #每天运行确保即时捕捉动量变化
+    
+    # # # 小市值股票策略的运行
+    run_daily(prepare_stock_list, time='9:05', reference_security='000300.XSHG')
+    run_monthly(trade_small_cap, 1 ,time='9:45')
+    run_daily(check_limit_up, time='14:00')
+    
+######################################## 1 大市值策略模块  ############################################
+def before_market_open_large_cap(context):
+    index300 = attribute_history(g.index , 220, '1d', ('close'), df=False)['close']
+    market_height = (mean(index300[-5:]) - min(index300)) / (max(index300) - min(index300))
+    if market_height < 0.20:
+        g.market_temperature = 'cold'
+    elif market_height > 0.90:
+        g.market_temperature = 'hot'
+    elif max(index300[-60:]) / min(index300) > 1.20:
+        g.market_temperature = 'warm' 
+        
+    all_stocks = get_index_stocks(g.index)
+    # 过滤科创北交股票、停牌股票、ST及其他具有退市标签的股票
+    all_stocks = filter_kcbj_stock(all_stocks)
+    all_stocks = filter_paused_stock(all_stocks)
+    all_stocks = filter_st_stock(all_stocks)
+
+    if g.market_temperature == "cold":
+        q = query(
+            valuation.code, 
+            ).filter(
+            valuation.pb_ratio > 0,
+            valuation.pb_ratio < 1,
+            cash_flow.subtotal_operate_cash_inflow > 0,
+            indicator.adjusted_profit > 0,
+            cash_flow.subtotal_operate_cash_inflow/indicator.adjusted_profit>2.0,
+            indicator.inc_return > 1.5,
+            indicator.inc_net_profit_year_on_year > -15,
+        	valuation.code.in_(all_stocks)
+        	).order_by(
+        	(indicator.roa/valuation.pb_ratio).desc()
+        ).limit(g.buy_large_cap_num + 1)
+    elif g.market_temperature == "warm":
+        q = query(
+            valuation.code, 
+            ).filter(
+            valuation.pb_ratio > 0,
+            valuation.pb_ratio < 1,
+            cash_flow.subtotal_operate_cash_inflow > 0,
+            indicator.adjusted_profit > 0,
+            cash_flow.subtotal_operate_cash_inflow/indicator.adjusted_profit>1.0,
+            indicator.inc_return > 2.0,
+            indicator.inc_net_profit_year_on_year > 0,
+        	valuation.code.in_(all_stocks)
+        	).order_by(
+        	(indicator.roa/valuation.pb_ratio).desc()
+        ).limit(g.buy_large_cap_num + 1)
+    elif g.market_temperature == "hot":
+        q = query(
+            valuation.code, 
+            ).filter(
+            valuation.pb_ratio > 3,
+            cash_flow.subtotal_operate_cash_inflow > 0,
+            indicator.adjusted_profit > 0,
+            cash_flow.subtotal_operate_cash_inflow/indicator.adjusted_profit>0.5,
+            indicator.inc_return > 3.0,
+            indicator.inc_net_profit_year_on_year > 20,
+        	valuation.code.in_(all_stocks)
+        	).order_by(
+        	indicator.roa.desc()
+        ).limit(g.buy_large_cap_num + 1)
+        
+    g.large_cap = list(get_fundamentals(q).code)
+    large_cap_name = [get_name(stk) for stk in g.large_cap]
+    log.info("大市值策略：今日股票池：", large_cap_name)
+
+# 大市值策略交易模块 
+def trade_large_cap(context):
+    large_cap_holding = g.large_cap_holding.copy()
+    for stock in large_cap_holding:
+        current_data = get_current_data()
+        nosell_1 = context.portfolio.positions[stock].price >= current_data[stock].high_limit
+        sell_2 = stock not in g.large_cap
+        if sell_2 and not nosell_1:
+            ret, value_order = close_position(stock)
+            g.large_cap_cash += abs(value_order)
+            if ret: g.large_cap_holding.remove(stock) # 如果全部卖出，那么就要移除
+        
+	# 根据股票数量分仓
+	# 此处只根据可用金额平均分配购买，不能保证每个仓位平均分配
+    position_count = len(g.large_cap_holding)
+    if g.buy_large_cap_num > position_count:
+        value = g.large_cap_cash / (g.buy_large_cap_num - position_count)
+        # value = context.portfolio.cash / (g.buy_large_cap_num - position_count)
+        
+        for stock in g.large_cap[:g.buy_large_cap_num]:
+            if stock not in g.large_cap_holding:
+                ret, value_order = open_position(stock, value)
+                g.large_cap_cash -= abs(value_order)
+                g.large_cap_holding.append(stock)
+                if ret:
+                    if len(g.large_cap_holding) >= g.buy_large_cap_num:
+                        break        
+
+
+###################################### 2 ETF轮动策略模块  ############################################
+def get_rank(etf_pool):
+    scores = pd.Series(index = etf_pool, dtype = 'float64')
+    for etf in etf_pool:
+        df = attribute_history(etf, g.m_days, '1d', ['close'])
+        y = df['log'] = np.log(df.close)
+        x = df['num'] = np.arange(df.log.size)
+        slope, intercept = np.polyfit(x, y, 1)
+        annualized_returns = math.pow(math.exp(slope), 250) - 1
+        r_squared = 1 - (sum((y - (slope * x + intercept))**2) / ((len(y) - 1) * np.var(y, ddof=1)))
+        scores[etf] = annualized_returns * r_squared 
+    # g.etf = [scores.idxmax()]
+    scores = scores.sort_values(ascending=False)
+    return list(scores.index)
+    
+def trade_etf(context):
+    target_list = get_rank(g.etf_pool)[:g.buy_etf_num]
+    target_list_name = [get_name(stk) for stk in target_list]
+    log.info('ETF轮动策略：今日股票池：', target_list_name)
+    # 卖出
+    etf_holding = g.etf_holding.copy()
+    for etf in etf_holding:
+        if etf not in target_list:
+            ret, value_order = close_position(etf)
+            g.etf_cash += abs(value_order)  
+            if ret: g.etf_holding.remove(etf) # 如果全部成交，那么就移除
+            
+    if len(g.etf_holding) < g.buy_etf_num:
+        value = g.etf_cash / (g.buy_etf_num - len(g.etf_holding))
+        # value = context.portfolio.available_cash / (g.buy_etf_num - len(g.etf_holding))
+        for etf in target_list:
+            # if context.portfolio.positions[etf].total_amount == 0:
+            ret, value_order = open_position(etf, value)        
+            g.etf_cash -= abs(value_order)
+            g.etf_holding.append(etf)	    
+		
+################################ 3 小市值策略交易模块 ############################################
+def trade_small_cap(context):
+    all_stocks = get_all_securities('stock', context.previous_date).index.tolist()
+    all_stocks = filter_kcbj_stock(all_stocks)
+    #高股息(全市场最大25%)
+    all_stocks = get_dividend_ratio_filter_list(context, all_stocks, False, 0, 0.25)    
+    # fuandamental data
+    df = get_fundamentals(query(valuation.code).filter(valuation.code.in_(all_stocks)).order_by(valuation.market_cap.asc()))    
+    
+    choice = list(df.code)
+    choice = filter_st_stock(choice)
+    choice = filter_paused_stock(choice)
+    choice = filter_limitup_stock(context,choice)
+    choice = filter_limitdown_stock(context,choice)
+    choice = filter_highprice_stock(context,choice)
+    choice = choice[:g.buy_small_cap_num]
+    choice_name = [get_name(stk) for stk in choice]
+    log.info('小市值策略：今日股票池：', choice_name)
+    
+    small_cap_holding = g.small_cap_holding.copy()
+    
+    for stock in small_cap_holding:
+        if (stock not in choice):
+            ret, value_order = close_position(stock)
+            g.small_cap_cash += abs(value_order)
+            if ret: g.small_cap_holding.remove(stock) # 如果全部卖出，那么就要移除      
+	
+    # buy
+    position_count = len(g.small_cap_holding)
+    if g.buy_small_cap_num > position_count:
+        value = g.small_cap_cash/(g.buy_small_cap_num - position_count)
+        # value = context.portfolio.available_cash/(g.buy_small_cap_num - position_count)
+        for stock in choice:
+            if stock not in g.small_cap_holding:
+                ret, value_order = open_position(stock, value)
+                g.small_cap_cash -= abs(value_order)
+                g.small_cap_holding.append(stock)
+                if ret:
+                    if len(g.small_cap_holding) >= g.buy_small_cap_num:
+                        break   
+    
+# 准备股票池
+def prepare_stock_list(context):
+    #获取已持有列表
+    g.small_cap_high_limit_list = []
+    if g.small_cap_holding:
+        df = get_price(g.small_cap_holding, end_date=context.previous_date, frequency='daily',
+                        fields=['close', 'high_limit'], count=1, panel=False)
+        g.small_cap_high_limit_list = df[df['close'] == df['high_limit']]['code'].tolist()
+
+#  调整昨日涨停股票
+def check_limit_up(context):
+     # 获取持仓的昨日涨停列表
+    current_data = get_current_data()
+    if g.small_cap_high_limit_list:
+        for stock in g.small_cap_high_limit_list:
+            if current_data[stock].last_price < current_data[stock].high_limit:
+                log.info("[%s]涨停打开，卖出" % get_name(stock))
+                # order_target(stock, 0)
+                ret, value_order = close_position(stock)
+                g.small_cap_cash += abs(value_order)  
+                if ret: g.small_cap_holding.remove(stock) # 如果全部成交，那么就移除
+            else:
+                log.info("[%s]涨停，继续持有" % get_name(stock))
+
+######################################### 其他函数 #######################################
+# 过滤科创北交股票
+def filter_kcbj_stock(stock_list):
+    for stock in stock_list[:]:
+        if stock[0] == '4' or stock[0] == '8' or stock[:3] == '688' or stock[:3] == '300' or stock[:3] == '301':
+            stock_list.remove(stock)
+    return stock_list
+    
+# 过滤停牌股票
+def filter_paused_stock(stock_list):
+	current_data = get_current_data()
+	return [stock for stock in stock_list if not current_data[stock].paused]
+	
+# 过滤ST及其他具有退市标签的股票
+def filter_st_stock(stock_list):
+	current_data = get_current_data()
+	return [stock for stock in stock_list
+			if not current_data[stock].is_st
+			and 'ST' not in current_data[stock].name
+			and '*' not in current_data[stock].name
+			and '退' not in current_data[stock].name]
+			
+		
+#1-1 根据最近一年分红除以当前总市值计算股息率并筛选    
+def get_dividend_ratio_filter_list(context, stock_list, sort, p1, p2):
+    time1 = context.previous_date
+    time0 = time1 - datetime.timedelta(days=365)
+    #获取分红数据，由于finance.run_query最多返回4000行，以防未来数据超限，最好把stock_list拆分后查询再组合
+    interval = 1000 #某只股票可能一年内多次分红，导致其所占行数大于1，所以interval不要取满4000
+    list_len = len(stock_list)
+    #截取不超过interval的列表并查询
+    q = query(finance.STK_XR_XD.code, finance.STK_XR_XD.a_registration_date, finance.STK_XR_XD.bonus_amount_rmb
+    ).filter(
+        finance.STK_XR_XD.a_registration_date >= time0,
+        finance.STK_XR_XD.a_registration_date <= time1,
+        finance.STK_XR_XD.code.in_(stock_list[:min(list_len, interval)]))
+    df = finance.run_query(q)
+    #对interval的部分分别查询并拼接
+    if list_len > interval:
+        df_num = list_len // interval
+        for i in range(df_num):
+            q = query(finance.STK_XR_XD.code, finance.STK_XR_XD.a_registration_date, finance.STK_XR_XD.bonus_amount_rmb
+            ).filter(
+                finance.STK_XR_XD.a_registration_date >= time0,
+                finance.STK_XR_XD.a_registration_date <= time1,
+                finance.STK_XR_XD.code.in_(stock_list[interval*(i+1):min(list_len,interval*(i+2))]))
+            temp_df = finance.run_query(q)
+            df = df.append(temp_df)
+    dividend = df.fillna(0)
+    dividend = dividend.set_index('code')
+    dividend = dividend.groupby('code').sum()
+    temp_list = list(dividend.index) #query查询不到无分红信息的股票，所以temp_list长度会小于stock_list
+    #获取市值相关数据
+    q = query(valuation.code,valuation.market_cap).filter(valuation.code.in_(temp_list))
+    cap = get_fundamentals(q, date=time1)
+    cap = cap.set_index('code')
+    #计算股息率
+    DR = pd.concat([dividend, cap] ,axis=1, sort=False)
+    DR['dividend_ratio'] = (DR['bonus_amount_rmb']/10000) / DR['market_cap']
+    #排序并筛选
+    DR = DR.sort_values(by=['dividend_ratio'], ascending=sort)
+    final_list = list(DR.index)[int(p1*len(DR)):int(p2*len(DR))]
+    return final_list
+
+# 过滤涨停的股票
+def filter_limitup_stock(context, stock_list):
+	last_prices = history(1, unit='1m', field='close', security_list=stock_list)
+	current_data = get_current_data()
+	
+	# 已存在于持仓的股票即使涨停也不过滤，避免此股票再次可买，但因被过滤而导致选择别的股票
+	return [stock for stock in stock_list if stock in context.portfolio.positions.keys()
+			or last_prices[stock][-1] < current_data[stock].high_limit]
+
+# 过滤跌停的股票
+def filter_limitdown_stock(context, stock_list):
+	last_prices = history(1, unit='1m', field='close', security_list=stock_list)
+	current_data = get_current_data()
+	
+	return [stock for stock in stock_list if stock in context.portfolio.positions.keys()
+			or last_prices[stock][-1] > current_data[stock].low_limit]
+
+#2-4 过滤股价高于9元的股票	
+def filter_highprice_stock(context,stock_list):
+	last_prices = history(1, unit='1m', field='close', security_list=stock_list)
+	return [stock for stock in stock_list if stock in context.portfolio.positions.keys()
+			or last_prices[stock][-1] < 9]
+
+
+# 平仓，卖出指定持仓
+# 平仓成功并全部成交，返回True
+# 报单失败或者报单成功但被取消（此时成交量等于0），或者报单非全部成交，返回False
+# 还要计入commision 费用
+def close_position(security):
+	order = order_target_value_(security, 0)  # 可能会因停牌失败
+	if order is None: return False, 0
+	temp = order.filled*order.price #- order.commission
+	if order.filled == order.amount: return True, temp
+	return False, temp
+
+# 开仓，买入指定价值的证券
+# 报单成功并成交（包括全部成交或部分成交，此时成交量大于0），返回True
+# 报单失败或者报单成功但被取消（此时成交量等于0），返回False
+def open_position(security, value):
+	order = order_target_value_(security, value)
+	if order is None: return False, 0
+	temp = order.filled*order.price #+ order.commission
+	if order.filled == order.amount: return True, temp
+	return False, temp
+
+# 根据Joinquant文档，当前报单函数都是阻塞执行，报单函数（如order_target_value）返回即表示报单完成
+# 报单成功返回报单（不代表一定会成交），否则返回None
+def order_target_value_(security, value):
+	if value == 0:
+		log.debug("卖出 %s" % (get_name(security)))
+	else:
+		log.debug("买入 %s ，市值： %f" % (get_name(security), value))	
+	# 如果股票停牌，创建报单会失败，order_target_value 返回None
+	# 如果股票涨跌停，创建报单会成功，order_target_value 返回Order，但是报单会取消
+	# 部成部撤的报单，聚宽状态是已撤，此时成交量>0，可通过成交量判断是否有成交
+	return order_target_value(security, value)
+
+# 通过代码返回股票名称
+def get_name(stk):
+    return get_security_info(stk).display_name+':'+stk[:11]
+
+
+ 
+
+
+
+
+
+
+
+
+
+
+
+
+
